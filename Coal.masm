@@ -1,0 +1,211 @@
+INCLUDE Irvine32.inc
+
+EXTERN SetCommTimeouts@8:PROC
+
+; move cursor to the value column (17) of a row
+GotoVal MACRO rowNo
+    mov  dh, rowNo
+    mov  dl, 17
+    call Gotoxy
+ENDM
+
+; print a label string at column 0 of a row
+PutLabel MACRO rowNo, strName
+    mov  dh, rowNo
+    mov  dl, 0
+    call Gotoxy
+    mov  edx, OFFSET strName
+    call WriteString
+ENDM
+
+; print ON/OFF for one bit of the flags byte
+ShowRelay MACRO rowNo, bitVal
+    LOCAL doPrint
+    GotoVal rowNo
+    mov  edx, OFFSET sOff
+    test rxFrame+4, bitVal
+    jz   doPrint
+    mov  edx, OFFSET sOn
+doPrint:
+    call WriteString
+ENDM
+
+.data
+portName  BYTE "\\.\COM6",0            ; change to your ESP32's port
+lblTitle  BYTE "========== SMART ROOM CONTROLLER (COM6) ==========",0
+lblPeople BYTE "People inside :",0
+lblSystem BYTE "System        :",0
+lblTemp   BYTE "Temperature   :",0
+lblHum    BYTE "Humidity      :",0
+lblLight  BYTE "Light         :",0
+lblRlight BYTE "Light relay   :",0
+lblRexh   BYTE "Exhaust relay :",0
+lblRfan   BYTE "Fan relay     :",0
+lblSpeed  BYTE "Fan speed     :",0
+lblKeys   BYTE "Keys:  A = add person   D = remove person   R = reset count   Q = quit",0
+sWait     BYTE "Waiting for data from the ESP32...",0
+sBlank    BYTE "                                  ",0
+sActive   BYTE "ACTIVE - room occupied ",0
+sStandby  BYTE "STANDBY - all off      ",0
+sBright   BYTE "BRIGHT",0
+sDark     BYTE "DARK  ",0
+sOn       BYTE "ON ",0
+sOff      BYTE "OFF",0
+sPad      BYTE "   ",0
+sUnitC    BYTE " C   ",0
+sUnitPct  BYTE " %   ",0
+msgFail   BYTE "Could not open COM6. Check the port and close Serial Monitor.",0
+msgBye    BYTE "Disconnected. The ESP32 keeps controlling the room on its own.",0
+
+commTimeouts DWORD 0, 0, 200, 0, 0     ; reads give up after 200 ms
+
+hPort     DWORD ?
+bytesRead DWORD ?
+bytesOut  DWORD ?
+sendCh    BYTE ?
+rxByte    BYTE ?
+rxFrame   BYTE 6 DUP(?)                ; temp, hum, dark, people, flags, fan%
+
+.code
+main PROC
+    INVOKE CreateFile, ADDR portName, GENERIC_READ OR GENERIC_WRITE, \
+           0, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0
+    cmp  eax, INVALID_HANDLE_VALUE
+    je   failed
+    mov  hPort, eax
+
+    push OFFSET commTimeouts
+    push hPort
+    call SetCommTimeouts@8
+
+    mov  eax, 2000                     ; ESP32 resets when the port opens
+    call Delay
+    call DrawScreen
+
+rx:
+    call ReadKey                       ; ZF=1 when no key pressed
+    jz   noKey
+    or   al, 20h                       ; make letters lowercase
+    cmp  al, 'q'
+    je   done
+    cmp  al, 'a'
+    je   sendKey
+    cmp  al, 'd'
+    je   sendKey
+    cmp  al, 'r'
+    jne  noKey
+sendKey:
+    mov  sendCh, al
+    call SendByte
+
+noKey:
+    INVOKE ReadFile, hPort, ADDR rxByte, 1, ADDR bytesRead, 0
+    cmp  bytesRead, 1
+    jne  rx
+    cmp  rxByte, 0FFh                  ; wait for the start marker
+    jne  rx
+    INVOKE ReadFile, hPort, ADDR rxFrame, 6, ADDR bytesRead, 0
+    cmp  bytesRead, 6
+    jne  rx
+
+    cmp  rxFrame, 99                   ; reject garbage frames
+    ja   rx
+    cmp  rxFrame+1, 100
+    ja   rx
+    cmp  rxFrame+5, 100
+    ja   rx
+
+    call ShowFrame
+    jmp  rx
+
+failed:
+    mov  edx, OFFSET msgFail
+    call WriteString
+    call Crlf
+    jmp  quit
+
+done:
+    INVOKE CloseHandle, hPort
+    mov  dh, 18
+    mov  dl, 0
+    call Gotoxy
+    mov  edx, OFFSET msgBye
+    call WriteString
+    call Crlf
+quit:
+    call WaitMsg
+    exit
+main ENDP
+
+DrawScreen PROC
+    call Clrscr
+    PutLabel 0,  lblTitle
+    PutLabel 2,  lblPeople
+    PutLabel 3,  lblSystem
+    PutLabel 5,  lblTemp
+    PutLabel 6,  lblHum
+    PutLabel 7,  lblLight
+    PutLabel 9,  lblRlight
+    PutLabel 10, lblRexh
+    PutLabel 11, lblRfan
+    PutLabel 12, lblSpeed
+    PutLabel 14, lblKeys
+    PutLabel 16, sWait
+    ret
+DrawScreen ENDP
+
+ShowFrame PROC
+    PutLabel 16, sBlank                ; clear the "waiting" message
+
+    GotoVal 2                          ; people inside
+    movzx eax, rxFrame+3
+    call WriteDec
+    mov  edx, OFFSET sPad
+    call WriteString
+
+    GotoVal 3                          ; system state
+    mov  edx, OFFSET sStandby
+    test rxFrame+4, 8
+    jz   sysPrint
+    mov  edx, OFFSET sActive
+sysPrint:
+    call WriteString
+
+    GotoVal 5                          ; temperature
+    movzx eax, rxFrame
+    call WriteDec
+    mov  edx, OFFSET sUnitC
+    call WriteString
+
+    GotoVal 6                          ; humidity
+    movzx eax, rxFrame+1
+    call WriteDec
+    mov  edx, OFFSET sUnitPct
+    call WriteString
+
+    GotoVal 7                          ; light
+    mov  edx, OFFSET sBright
+    cmp  rxFrame+2, 0
+    je   lightPrint
+    mov  edx, OFFSET sDark
+lightPrint:
+    call WriteString
+
+    ShowRelay 9, 1                     ; light relay
+    ShowRelay 10, 2                    ; exhaust relay
+    ShowRelay 11, 4                    ; fan relay
+
+    GotoVal 12                         ; fan speed
+    movzx eax, rxFrame+5
+    call WriteDec
+    mov  edx, OFFSET sUnitPct
+    call WriteString
+    ret
+ShowFrame ENDP
+
+SendByte PROC
+    INVOKE WriteFile, hPort, ADDR sendCh, 1, ADDR bytesOut, 0
+    ret
+SendByte ENDP
+
+END main
